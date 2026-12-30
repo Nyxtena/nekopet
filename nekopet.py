@@ -45,7 +45,10 @@ WEB_URL = "https://github.com/Nyxtena"   # opens on click
 BOREDOM_S = (20, 45)          # idle before choosing a new antics
 DEBUG = "--debug" in sys.argv  # magenta box + console diagnostics, no transparency
 NO_SHAPE = "--no-shape" in sys.argv  # disable X shaping entirely (fallback)
-VERSION = "5.2"               # bump on every pushed fix so we know what's running
+VERSION = "5.3"               # bump on every pushed fix so we know what's running
+ALPHA_THRESH = 100            # alpha <= this counts as transparent everywhere:
+                              # display quantization AND shape building use it,
+                              # so the two can never disagree about a pixel
 
 
 def diagnose():
@@ -89,7 +92,7 @@ def key_out_background(img, thresh=245):
     return img
 
 
-def shape_rects(pil_img, thresh=100):
+def shape_rects(pil_img, thresh=ALPHA_THRESH):
     """Opaque runs per row of an RGBA image -> [(x, y, w, 1), ...]."""
     w, h = pil_img.size
     px = pil_img.split()[3].load()
@@ -107,19 +110,38 @@ def shape_rects(pil_img, thresh=100):
     return rects
 
 
-def mirror_rects(rects, width):
-    """Mirror rect list horizontally (for facing left)."""
-    return [(width - x - w, y, w, h) for (x, y, w, h) in rects]
-    """Make near-white background pixels transparent (in place-safe copy)."""
+def quantize_alpha(img, thresh=ALPHA_THRESH):
+    """Snap every pixel to fully transparent or fully opaque (copy).
+
+    The display path blends RGBA over the label's magenta background, so
+    any semi-transparent edge pixel picks up a purple tint; meanwhile the
+    shape path applied its own threshold, so the displayed sprite and the
+    window shape disagreed about exactly the fringe pixels. Quantizing
+    once, at load time, with the same threshold shape_rects() uses, makes
+    display and mask describe exactly the same set of pixels — no fringe
+    left to blend over magenta. (Also removes the orphaned dead code that
+    used to sit after mirror_rects' return, and mirror_rects itself,
+    which only existed to precompute shapes for static frames.)
+    """
     img = img.convert("RGBA")
     px = img.load()
     w, h = img.size
     for y in range(h):
         for x in range(w):
             r, g, b, a = px[x, y]
-            if r >= thresh and g >= thresh and b >= thresh:
-                px[x, y] = (r, g, b, 0)
+            if a <= thresh:
+                px[x, y] = (0, 0, 0, 0)
+            elif a < 255:
+                px[x, y] = (r, g, b, 255)
     return img
+
+
+def open_page():
+    """Open WEB_URL, logging instead of dying silently on failure."""
+    try:
+        webbrowser.open(WEB_URL)
+    except Exception:
+        traceback.print_exc()
 
 
 # ------------------------------------------------------- window detection
@@ -197,8 +219,8 @@ class Nekopet(tk.Tk):
         self.sh = self.winfo_screenheight()
 
         # sprite frames (PIL -> PhotoImage), rebuilt per-frame for animation
-        self.base = key_out_background(
-            Image.open(SPRITE_PATH).resize((SIZE, SIZE), Image.LANCZOS))
+        self.base = quantize_alpha(key_out_background(
+            Image.open(SPRITE_PATH).resize((SIZE, SIZE), Image.LANCZOS)))
         # walk cycle frames (side view, facing right)
         self.walk_frames = []
         for i in range(4):
@@ -207,20 +229,13 @@ class Nekopet(tk.Tk):
                 fr = Image.open(wp).convert("RGBA")
                 s = SIZE / fr.size[1]
                 self.walk_frames.append(
-                    key_out_background(fr.resize((int(fr.size[0] * s), SIZE), Image.LANCZOS)))
+                    quantize_alpha(key_out_background(
+                        fr.resize((int(fr.size[0] * s), SIZE), Image.LANCZOS))))
         self.walk_phase = 0
         self._xshape = None      # lazy X Shape extension state
-        self._shape_key = None
-        # precompute shape rects once (base + walk frames, both facings)
-        self._shape_cache = {("base", 1): shape_rects(self.base)}
-        self._shape_cache[("base", -1)] = mirror_rects(
-            self._shape_cache[("base", 1)], SIZE)
-        for i, fr in enumerate(self.walk_frames):
-            canvas = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-            canvas.paste(fr, ((SIZE - fr.size[0]) // 2, (SIZE - fr.size[1]) // 2), fr)
-            self._shape_cache[("walk", i, 1)] = shape_rects(canvas)
-            self._shape_cache[("walk", i, -1)] = mirror_rects(
-                self._shape_cache[("walk", i, 1)], SIZE)
+        self._last_mask = None   # alpha bytes of the last shape we sent;
+                                 # render() rebuilds the shape from the exact
+                                 # frame being displayed whenever this changes
         self.facing = 1          # 1 = right, -1 = left
         self.bob = 0             # walk bounce phase
         self.squash = 0          # squash & stretch timer
@@ -245,12 +260,15 @@ class Nekopet(tk.Tk):
 
         # input
         self.img_label.bind("<Button-1>", self.on_click)
+        # fallback: a click that reaches the toplevel but not the label
+        # still counts (the handler ignores events the label already took)
+        self.bind("<Button-1>", self._on_window_click)
         self.img_label.bind("<Button-3>", self.on_right_click)
         self.img_label.bind("<B1-Motion>", self.on_drag)
         self.img_label.bind("<ButtonRelease-1>", self.on_drop)
 
         self.menu = tk.Menu(self, tearoff=0)
-        self.menu.add_command(label="Open Athena's page", command=lambda: webbrowser.open(WEB_URL))
+        self.menu.add_command(label="Open Athena's page", command=open_page)
         self.menu.add_command(label="Pause / resume", command=self.toggle_pause)
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self.destroy)
@@ -463,14 +481,14 @@ class Nekopet(tk.Tk):
         except Exception:
             self._xshape = None
 
-    def _apply_shape(self, frame_key):
-        """Clip the window to the sprite's opaque pixels.
+    def _apply_shape(self, rects):
+        """Clip the window to the given rects and make them the click area.
 
-        Shape rects are precomputed once per frame; each call is a single
-        shape_rectangles X request, skipped entirely when the frame hasn't
-        changed since the last call.
+        Called by render() with rects built from the exact frame about to
+        be displayed, and only when that frame's alpha mask has changed
+        since the last call.
         """
-        if NO_SHAPE or self._shape_key == frame_key:
+        if NO_SHAPE:
             return
         self._init_xshape()
         if not self._xshape:
@@ -480,12 +498,19 @@ class Nekopet(tk.Tk):
             d, SK, SO = xs["d"], xs["SK"], xs["SO"]
             win = d.create_resource_object("window", self.winfo_id())
             # ordering=2 (YXSorted): rects are built top-to-bottom, left-to-right
-            win.shape_rectangles(SO.Set, SK.Bounding, 2, 0, 0,
-                                 self._shape_cache[frame_key])
+            win.shape_rectangles(SO.Set, SK.Bounding, 2, 0, 0, rects)
+            # Input shape: v5.x never set it, leaving the click region to
+            # server defaults — on XWayland that does not reliably track
+            # the bounding shape, so clicks on her visible body fell
+            # through and the page never opened. Set it explicitly to the
+            # same rects so input lands exactly where she is drawn.
+            try:
+                win.shape_rectangles(SO.Set, SK.Input, 2, 0, 0, rects)
+            except Exception:
+                pass  # server without input-shape support: bounding only
             # flush() not sync(): push the request out without blocking on a
             # round-trip (sync() starves the tick loop on XWayland -> freeze)
             d.flush()
-            self._shape_key = frame_key
         except Exception:
             self._xshape = None  # don't keep retrying a broken path
 
@@ -500,11 +525,8 @@ class Nekopet(tk.Tk):
             self.walk_phase += 1
             idx = (self.walk_phase // 4) % len(self.walk_frames)
             img = self.walk_frames[idx]
-            frame_key = ("walk", idx, self.facing)
         else:
             img = self.base
-            idx = 0
-            frame_key = ("base", self.facing)
         if self.facing < 0:
             img = img.transpose(Image.FLIP_LEFT_RIGHT)
         # walk bounce + squash & stretch
@@ -516,13 +538,33 @@ class Nekopet(tk.Tk):
             # fillcolor=transparent: rotate() defaults to opaque black fill
             img = img.rotate(tilt, resample=Image.BICUBIC, expand=False,
                              fillcolor=(0, 0, 0, 0))
-        # composite onto a full SIZE×SIZE canvas, sprite centered
+        # Composite onto a full SIZE×SIZE canvas, sprite centered, with the
+        # bounce baked INTO the canvas. v5.x instead shifted the label by
+        # -bounce while the window shape stayed static — and the shape also
+        # ignored the tilt rotation and the sit squash — so the visible
+        # sprite and the window/input shape disagreed by up to ~6px plus a
+        # rotation. That one mismatch is the shared root of both issues:
+        # sprite pixels drawn where the shape had clipped the window away
+        # (and magenta showing where the shape kept pixels the sprite had
+        # bounced out of) read as black/purple splotchiness, and clicks on
+        # her visible body landed in shaped-away, click-through territory.
         final = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-        final.paste(img, ((SIZE - img.size[0]) // 2, (SIZE - img.size[1]) // 2), img)
-        self._apply_shape(frame_key)
+        final.paste(img, ((SIZE - img.size[0]) // 2,
+                          (SIZE - img.size[1]) // 2 - int(bounce)), img)
+        # The sit-resize and tilt-rotate above resample alpha, creating
+        # NEW semi-transparent pixels after the load-time quantization —
+        # re-quantize the composited frame so the displayed image is
+        # strictly binary-alpha, exactly matching the shape built below.
+        final = quantize_alpha(final)
+        # Shape from the EXACT pixels about to be displayed (post flip,
+        # squash, tilt and bounce), resent only when the mask changes.
+        mask = final.split()[3].tobytes()
+        if mask != self._last_mask:
+            self._last_mask = mask
+            self._apply_shape(shape_rects(final))
         self.frame = ImageTk.PhotoImage(final)
         self.img_label.config(image=self.frame)
-        self.img_label.place(x=0, y=-int(bounce), width=SIZE, height=SIZE)
+        self.img_label.place(x=0, y=0, width=SIZE, height=SIZE)
 
     # ------------------------------------------------------------ interaction
     def on_click(self, event):
@@ -546,7 +588,15 @@ class Nekopet(tk.Tk):
             self.set_overlay("!", 30)
             self.facing *= -1  # huffy turn-away
             self.state, self.state_t = "startled", 40
-        webbrowser.open(WEB_URL)
+        open_page()
+
+    def _on_window_click(self, event):
+        # Toplevel fallback for clicks that miss the label; the label sits
+        # at (0, 0) at full window size, so coordinates line up 1:1. If the
+        # label already handled this event, event.widget says so — skip,
+        # or every click would open the page twice.
+        if event.widget is not self.img_label:
+            self.on_click(event)
 
     def on_right_click(self, event):
         self.menu.tk_popup(event.x_root, event.y_root)
